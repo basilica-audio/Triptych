@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Host bypass now delays the dry signal by the reported latency**, so bypass A/B stays
   time-aligned with lookahead engaged.
 - A host that re-prepares the plugin from inside the latency notification no longer deadlocks.
+- **A session saved by an older version now recalls its missing settings as defaults.** Loaded
+  into an already used instance, they previously kept that instance's current values (for
+  example Mix, Lookahead or crossover slope).
+- **Mix below 100 % is time-aligned above 192 kHz** with lookahead engaged.
 - **`Parallel-Style Density` pushed the reference programme to +2.94 dBFS.** The preset is
   built on **upward** compression — all three bands at ratio 0.6:1 below a −38 dB threshold
   with a 10 dB range — which is exactly its intent (raise the quiet material until the mix

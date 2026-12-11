@@ -1018,3 +1018,40 @@ TEST_CASE ("Non-finite values in a state chunk never reach a parameter", "[state
             CHECK (std::isfinite (parameter->getValue()));
     }
 }
+
+TEST_CASE ("A state missing parameters recalls their defaults into a used instance", "[state][regression]")
+{
+    TriptychAudioProcessor processor;
+
+    juce::MemoryBlock full;
+    processor.getStateInformation (full);
+
+    const auto xml = juce::AudioProcessor::getXmlFromBinary (full.getData(), static_cast<int> (full.getSize()));
+    REQUIRE (xml != nullptr);
+
+    auto tree = juce::ValueTree::fromXml (*xml);
+    const char* const missing[] = { ParamIDs::mix, ParamIDs::lookahead, ParamIDs::crossoverSlope };
+
+    for (const auto* id : missing)
+    {
+        const auto child = tree.getChildWithProperty ("id", juce::String (id));
+        REQUIRE (child.isValid());
+        tree.removeChild (child, nullptr);
+    }
+
+    const auto prunedXml = tree.createXml();
+    juce::MemoryBlock pruned;
+    juce::AudioProcessor::copyXmlToBinary (*prunedXml, pruned);
+
+    for (const auto* id : missing)
+        processor.apvts.getParameter (id)->setValueNotifyingHost (0.4f);
+
+    processor.setStateInformation (pruned.getData(), static_cast<int> (pruned.getSize()));
+
+    for (const auto* id : missing)
+    {
+        INFO (id);
+        auto* parameter = processor.apvts.getParameter (id);
+        CHECK (parameter->getValue() == Catch::Approx (parameter->getDefaultValue()));
+    }
+}

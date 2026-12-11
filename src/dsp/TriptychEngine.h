@@ -304,10 +304,9 @@ private:
     juce::AudioBuffer<float> listenBuffer;
 
     // Sized for the worst-case wet latency the Lookahead parameter can ask
-    // for: 5 ms at 192 kHz is 960 samples, so 1024 covers every supported
-    // rate. juce::dsp::DryWetMixer's default-constructed maximum is 0, which
+    // for: 5 ms at 768 kHz is 3840 samples. juce::dsp::DryWetMixer's default-constructed maximum is 0, which
     // would assert the moment setWetLatency() is called.
-    static constexpr int maximumWetLatencySamples = 1024;
+    static constexpr int maximumWetLatencySamples = 4096;
 
     juce::dsp::DryWetMixer<float> dryWetMixer { maximumWetLatencySamples };
 

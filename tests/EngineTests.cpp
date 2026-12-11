@@ -619,3 +619,25 @@ TEST_CASE ("T19: per-band GR taps match the measured reduction, idle bands repor
     CHECK (meter.mid.loadGateDb() == Catch::Approx (0.0f).margin (0.01f));
     CHECK (meter.high.loadGateDb() == Catch::Approx (0.0f).margin (0.01f));
 }
+
+TEST_CASE ("The dry path stays aligned with 5 ms lookahead at 384 kHz", "[engine][latency][mix]")
+{
+    constexpr int blockSize = 4096;
+    constexpr int lookahead = 1920; // 5 ms at 384 kHz
+    constexpr int impulseAt = 10;
+
+    TriptychEngine engine;
+    engine.setLookaheadSamples (lookahead);
+    engine.setMixPercent (0.0f);
+    engine.prepare ({ 384000.0, static_cast<juce::uint32> (blockSize), 2 });
+
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    buffer.clear();
+    buffer.setSample (0, impulseAt, 1.0f);
+
+    juce::dsp::AudioBlock<float> block (buffer);
+    engine.process (block);
+
+    CHECK (std::abs (buffer.getSample (0, impulseAt + lookahead) - 1.0f) < 1.0e-6f);
+    CHECK (std::abs (buffer.getSample (0, impulseAt + 1023)) < 1.0e-6f);
+}

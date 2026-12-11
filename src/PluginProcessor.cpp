@@ -685,8 +685,8 @@ void TriptychAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 
     // v0.5.0 state schema versioning: stamp the schema the tree was written
     // with, so a future release can migrate deliberately instead of relying
-    // purely on replaceState()'s tolerance. 4 -> 5 needs no transform (the
-    // twenty-three additions are purely additive and neutral), but the hook
+    // purely on defaults. 4 -> 5 needs no transform (the twenty-three
+    // additions are purely additive and neutral), but the hook
     // now exists - an absent attribute means v0.4.0 or older.
     state.setProperty (stateVersionProperty, stateSchemaVersion, nullptr);
 
@@ -714,13 +714,23 @@ void TriptychAudioProcessor::setStateInformation (const void* data, int sizeInBy
             incoming.removeChild (index, nullptr);
     }
 
-    // Schema resolution. A tree without the attribute was written by v0.4.0
-    // or older; a v0.4.0-shaped tree simply lacks the twenty-three v0.5.0 IDs
-    // and APVTS::replaceState() leaves each of them at its (neutral)
-    // constructor default - the proven tolerant-migration mechanism this
-    // plugin has used since v0.2.0. No 4 -> 5 transform is needed.
-    const auto incomingVersion = static_cast<int> (incoming.getProperty (stateVersionProperty, 4));
-    juce::ignoreUnused (incomingVersion);
+    // replaceState() leaves a parameter with no entry in the tree at its
+    // current value. Add the default for each missing one, so a state written
+    // by an older version recalls the same way into a used instance as into a
+    // fresh one.
+    for (auto* parameter : getParameters())
+    {
+        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (parameter))
+        {
+            if (incoming.getChildWithProperty ("id", ranged->getParameterID()).isValid())
+                continue;
+
+            juce::ValueTree entry ("PARAM");
+            entry.setProperty ("id", ranged->getParameterID(), nullptr);
+            entry.setProperty ("value", ranged->convertFrom0to1 (ranged->getDefaultValue()), nullptr);
+            incoming.appendChild (entry, nullptr);
+        }
+    }
 
     apvts.replaceState (incoming);
 }

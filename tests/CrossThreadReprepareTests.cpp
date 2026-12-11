@@ -6,6 +6,7 @@
 #include <juce_events/juce_events.h>
 
 #include <atomic>
+#include <cmath>
 #include <thread>
 
 // Regression coverage for the cross-thread AsyncUpdater bug class fixed in
@@ -254,4 +255,26 @@ TEST_CASE ("Concurrent prepareToPlay and automation-driven lookahead reprepare s
     hostThread.join();
 
     REQUIRE_FALSE (sawNonFiniteOutput.load());
+
+    // Settle: the automation thread has stopped, so the lookahead parameter
+    // holds its final value. After a few blocks with the message queue
+    // pumped, the latency reported to the host must equal the resolved
+    // lookahead of that final value (issue #60).
+    {
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+
+        for (int round = 0; round < 6; ++round)
+        {
+            buffer.clear();
+            processor.processBlock (buffer, midi);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+            processor.handleUpdateNowIfNeeded();
+        }
+
+        const auto finalChoice = juce::jlimit (0, 3, static_cast<int> (std::lround (lookaheadParam->convertFrom0to1 (lookaheadParam->getValue()))));
+        const auto expected = static_cast<int> (std::lround (static_cast<double> (TriptychAudioProcessor::lookaheadSecondsForChoice (finalChoice)) * 192000.0));
+
+        REQUIRE (processor.getLatencySamples() == expected);
+    }
 }

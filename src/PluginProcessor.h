@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 
+#include "dsp/Lookahead.h"
 #include "dsp/TriptychEngine.h"
 #include "presets/PresetManager.h"
 
@@ -27,6 +28,11 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    // Delays the dry main bus by the reported latency, so a host-bypassed
+    // instance stays aligned with the delay compensation the host keeps applying.
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using juce::AudioProcessor::processBlockBypassed;
 
     //==============================================================================
     juce::AudioProcessorEditor* createEditor() override;
@@ -213,8 +219,10 @@ private:
     // ThreadSanitizer to race in practice, not just in theory - so the two
     // entry points are serialised below by asyncHandshakeMutex, never taken
     // by processBlock() or anything it calls (no lock/allocation added to
-    // the audio thread).
-    std::mutex asyncHandshakeMutex;
+    // the audio thread). Recursive because setLatencySamples() notifies the
+    // host synchronously, and a host may answer by calling prepareToPlay()
+    // on the same thread.
+    std::recursive_mutex asyncHandshakeMutex;
 
     // The rate prepareToPlay() was last called with. Deliberately NOT
     // AudioProcessor::getSampleRate(), which is only populated by the host
@@ -239,6 +247,13 @@ private:
     // this has to be atomic even though only the audio thread ever performs
     // the read-modify-write in processBlock().
     std::atomic<int> appliedLookaheadSamples { 0 };
+
+    // Dry-path history for processBlockBypassed(). processBlock() keeps it
+    // filled, so engaging bypass does not open a gap of one latency length.
+    trpt::LookaheadDelay bypassDelay;
+
+    // Audio-thread side of the lookahead latency handshake described above.
+    void serviceLookaheadHandshake();
 
     void handleAsyncUpdate() override;
 

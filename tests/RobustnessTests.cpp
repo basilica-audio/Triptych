@@ -1,12 +1,12 @@
 #include "AllocationGuard.h"
 
-#include <limits>
 #include "PluginProcessor.h"
 #include "params/ParameterIds.h"
 #include "TestHelpers.h"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <limits>
 #include <random>
 
@@ -484,10 +484,9 @@ TEST_CASE ("T15: extreme v0.5.0 parameter settings survive NaN/Inf/denormal inpu
             CHECK_NOTHROW (processor.processBlock (buffer, midi));
             processor.handleUpdateNowIfNeeded();
 
-            // Recovery: after a reset and sane input, the output is finite
-            // again within a handful of blocks.
-            processor.reset();
+            CHECK (TestHelpers::allSamplesFinite (buffer));
 
+            // Recovery without reset(): a non-finite sample must not latch.
             juce::Random random (0x1EEE);
 
             for (int blockIndex = 0; blockIndex < 12; ++blockIndex)
@@ -498,10 +497,11 @@ TEST_CASE ("T15: extreme v0.5.0 parameter settings survive NaN/Inf/denormal inpu
 
                 CHECK_NOTHROW (processor.processBlock (buffer, midi));
                 processor.handleUpdateNowIfNeeded();
-            }
 
-            INFO ("lookaheadChoice=" << lookaheadChoice << " slopeChoice=" << slopeChoice);
-            CHECK (TestHelpers::allSamplesFinite (buffer));
+                INFO ("lookaheadChoice=" << lookaheadChoice << " slopeChoice=" << slopeChoice
+                      << " blockIndex=" << blockIndex);
+                CHECK (TestHelpers::allSamplesFinite (buffer));
+            }
         }
     }
 }
@@ -654,4 +654,141 @@ TEST_CASE ("After a loud burst, a silent tail decays to exact-zero rest with no 
     }
 
     CHECK (TestHelpers::peakAbsolute (buffer) > 1.0e-3f);
+}
+
+// =========================================================================
+// Issue #59: one NaN/Inf sample, or an overflowing block, must not latch in
+// the crossover, detector or ballistics state. Unlike a host transport
+// restart, nothing here calls reset().
+namespace
+{
+    enum class Poison { none, mainNonFinite, sidechainNonFinite, mainOverflow };
+
+    struct PoisonRun
+    {
+        bool everyBlockFinite = true;
+        double finalRms = 0.0;
+        float finalMidReductionDb = 0.0f;
+    };
+
+    PoisonRun runPoisonScenario (Poison poison, bool externalKey)
+    {
+        constexpr auto sampleRate = 48000.0;
+        constexpr int blockSize = 512;
+        constexpr int poisonBlock = 5;
+        constexpr int numBlocks = 80;
+
+        TriptychAudioProcessor processor;
+        enableSidechainBus (processor);
+
+        const auto set = [&processor] (const char* id, float value)
+        {
+            auto* parameter = processor.apvts.getParameter (id);
+            REQUIRE (parameter != nullptr);
+            parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+        };
+
+        // Only the Mid band compresses.
+        set (ParamIDs::lowRatio, 1.0f);
+        set (ParamIDs::highRatio, 1.0f);
+        set (ParamIDs::midThreshold, -40.0f);
+        set (ParamIDs::midRatio, 8.0f);
+        set (ParamIDs::scSource, externalKey ? 1.0f : 0.0f);
+
+        processor.prepareToPlay (sampleRate, blockSize);
+
+        juce::AudioBuffer<float> buffer (4, blockSize);
+        juce::MidiBuffer midi;
+        PoisonRun result;
+
+        for (int blockIndex = 0; blockIndex < numBlocks; ++blockIndex)
+        {
+            const auto offset = static_cast<juce::int64> (blockIndex) * blockSize;
+            juce::AudioBuffer<float> main (buffer.getArrayOfWritePointers(), 2, blockSize);
+            juce::AudioBuffer<float> key (buffer.getArrayOfWritePointers() + 2, 2, blockSize);
+            TestHelpers::fillWithSine (main, sampleRate, 1000.0, 0.5f, offset);
+            TestHelpers::fillWithSine (key, sampleRate, 1000.0, 0.8f, offset);
+
+            if (blockIndex == poisonBlock && poison != Poison::none)
+            {
+                auto& victim = poison == Poison::sidechainNonFinite ? key : main;
+
+                for (int channel = 0; channel < 2; ++channel)
+                {
+                    if (poison == Poison::mainOverflow)
+                    {
+                        for (int i = 0; i < blockSize; ++i)
+                            victim.setSample (channel, i, (i % 2 == 0 ? 1.0f : -1.0f) * std::numeric_limits<float>::max());
+                    }
+                    else
+                    {
+                        victim.setSample (channel, 10, std::numeric_limits<float>::quiet_NaN());
+                        victim.setSample (channel, 20, std::numeric_limits<float>::infinity());
+                        victim.setSample (channel, 30, -std::numeric_limits<float>::infinity());
+                    }
+                }
+            }
+
+            processor.processBlock (buffer, midi);
+
+            if (! TestHelpers::allSamplesFinite (main))
+                result.everyBlockFinite = false;
+
+            if (blockIndex == numBlocks - 1)
+                result.finalRms = TestHelpers::rms (main);
+        }
+
+        result.finalMidReductionDb = processor.getGainReductionMeter().mid.loadCompressorDb();
+        return result;
+    }
+}
+
+TEST_CASE ("Non-finite or overflowing input does not latch; no reset() needed (issue #59)", "[robustness][nan][regression]")
+{
+    struct Scenario { Poison poison; bool externalKey; const char* name; };
+
+    for (const auto& scenario : { Scenario { Poison::mainNonFinite, false, "main input, internal key" },
+                                  Scenario { Poison::mainNonFinite, true, "main input, external key" },
+                                  Scenario { Poison::sidechainNonFinite, true, "sidechain bus" },
+                                  Scenario { Poison::mainOverflow, false, "overflowing main input" } })
+    {
+        INFO (scenario.name);
+
+        const auto reference = runPoisonScenario (Poison::none, scenario.externalKey);
+        const auto poisoned = runPoisonScenario (scenario.poison, scenario.externalKey);
+
+        // The reference compresses, so the comparisons below are not vacuous.
+        REQUIRE (reference.finalMidReductionDb < -3.0f);
+
+        CHECK (poisoned.everyBlockFinite);
+        CHECK (std::abs (juce::Decibels::gainToDecibels (poisoned.finalRms) - juce::Decibels::gainToDecibels (reference.finalRms)) <= 1.0);
+        CHECK (std::abs (poisoned.finalMidReductionDb - reference.finalMidReductionDb) <= 1.0f);
+    }
+}
+
+TEST_CASE ("A NaN split or mix value is ignored by the engine", "[robustness][nan]")
+{
+    for (const auto* id : { ParamIDs::lowMidSplit, ParamIDs::midHighSplit, ParamIDs::mix })
+    {
+        INFO (id);
+
+        TriptychAudioProcessor processor;
+        processor.prepareToPlay (48000.0, 512);
+
+        auto* parameter = processor.apvts.getParameter (id);
+        REQUIRE (parameter != nullptr);
+        parameter->setValueNotifyingHost (std::numeric_limits<float>::quiet_NaN());
+
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+
+        for (int blockIndex = 0; blockIndex < 8; ++blockIndex)
+        {
+            TestHelpers::fillWithSine (buffer, 48000.0, 1000.0, 0.5f, static_cast<juce::int64> (blockIndex) * 512);
+            processor.processBlock (buffer, midi);
+            CHECK (TestHelpers::allSamplesFinite (buffer));
+        }
+
+        CHECK (TestHelpers::rms (buffer) > 0.01);
+    }
 }

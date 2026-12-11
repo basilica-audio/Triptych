@@ -969,3 +969,52 @@ TEST_CASE ("State schema version 5 is stamped on save and survives a round-trip"
     const auto reTree = juce::ValueTree::fromXml (*reXml);
     CHECK (static_cast<int> (reTree.getProperty (TriptychAudioProcessor::stateVersionProperty, 0)) == TriptychAudioProcessor::stateSchemaVersion);
 }
+
+// setStateInformation() takes bytes from a session file, so it is untrusted.
+TEST_CASE ("Malformed state chunks leave the parameters untouched", "[state][robustness]")
+{
+    TriptychAudioProcessor processor;
+
+    auto* output = processor.apvts.getParameter (ParamIDs::output);
+    REQUIRE (output != nullptr);
+    output->setValueNotifyingHost (output->convertTo0to1 (6.0f));
+    const auto expected = output->getValue();
+
+    juce::MemoryBlock valid;
+    processor.getStateInformation (valid);
+
+    const char garbage[] = "not a state chunk at all";
+
+    juce::MemoryBlock foreign;
+    juce::AudioProcessor::copyXmlToBinary (juce::XmlElement ("SomethingElse"), foreign);
+
+    processor.setStateInformation (nullptr, 0);
+    processor.setStateInformation (garbage, static_cast<int> (sizeof (garbage)));
+    processor.setStateInformation (valid.getData(), static_cast<int> (valid.getSize() / 2));
+    processor.setStateInformation (foreign.getData(), static_cast<int> (foreign.getSize()));
+
+    CHECK (output->getValue() == Catch::Approx (expected));
+}
+
+TEST_CASE ("Non-finite values in a state chunk never reach a parameter", "[state][robustness][nan]")
+{
+    TriptychAudioProcessor processor;
+
+    for (const auto* text : { "nan", "inf", "-inf" })
+    {
+        INFO (text);
+
+        auto tree = processor.apvts.copyState();
+
+        for (auto child : tree)
+            child.setProperty ("value", juce::String (text), nullptr);
+
+        const auto xml = tree.createXml();
+        juce::MemoryBlock chunk;
+        juce::AudioProcessor::copyXmlToBinary (*xml, chunk);
+        processor.setStateInformation (chunk.getData(), static_cast<int> (chunk.getSize()));
+
+        for (auto* parameter : processor.getParameters())
+            CHECK (std::isfinite (parameter->getValue()));
+    }
+}

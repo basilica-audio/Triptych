@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A NaN or Inf sample no longer latches the output until `reset()`.** Non-finite samples in
+  the main input and the sidechain are replaced by 0; finite samples are untouched. If the
+  output still overflows, the DSP state is reset and that block is silenced. NaN split or mix
+  values are ignored, and non-finite values in a saved state are dropped on load.
+- **Lookahead latency could stay wrong** after switching Off -> 3 ms -> Off in quick
+  succession: the host kept compensating 3 ms while the engine ran with none.
+- **Host bypass now delays the dry signal by the reported latency**, so bypass A/B stays
+  time-aligned with lookahead engaged.
+- A host that re-prepares the plugin from inside the latency notification no longer deadlocks.
 - **`Parallel-Style Density` pushed the reference programme to +2.94 dBFS.** The preset is
   built on **upward** compression — all three bands at ratio 0.6:1 below a −38 dB threshold
   with a 10 dB range — which is exactly its intent (raise the quiet material until the mix

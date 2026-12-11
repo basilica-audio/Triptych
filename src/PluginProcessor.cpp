@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/NonFiniteGuard.h"
 #include "PluginEditor.h"
 
 #include <cmath>
@@ -464,7 +465,10 @@ void TriptychAudioProcessor::handleAsyncUpdate()
     const auto requested = requestedLookaheadSamples.load (std::memory_order_relaxed);
 
     setLatencySamples (requested);
-    reportedLookaheadSamples.store (requested, std::memory_order_release);
+
+    // Read back rather than storing `requested`: a host that re-prepares from
+    // inside the notification above has already replaced the latency.
+    reportedLookaheadSamples.store (getLatencySamples(), std::memory_order_release);
 }
 
 //==============================================================================
@@ -504,6 +508,9 @@ void TriptychAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 
     engine.prepare (spec);
 
+    bypassDelay.prepare (spec.numChannels, static_cast<int> (std::ceil (lookaheadSecondsForChoice (3) * sampleRate)));
+    bypassDelay.setDelaySamples (resolvedLookahead);
+
     // Zero while lookahead is Off - the v0.1-v0.4 invariant every existing
     // session relies on. Otherwise exactly the lookahead length in samples;
     // the LR crossovers (minimum-phase IIR) and the causal, ballistics-driven
@@ -524,6 +531,7 @@ void TriptychAudioProcessor::releaseResources()
 void TriptychAudioProcessor::reset()
 {
     engine.reset();
+    bypassDelay.reset();
 }
 
 bool TriptychAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -572,32 +580,20 @@ void TriptychAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     for (auto channel = mainInputChannels; channel < mainOutputChannels; ++channel)
         mainBuffer.clear (channel, 0, mainBuffer.getNumSamples());
 
+    // One NaN or Inf would otherwise stay in the crossover and detector state
+    // until reset(). Finite samples are left bit-identical.
+    basilica::scrubNonFinite (mainBuffer);
+
     pushParametersToEngine();
+    serviceLookaheadHandshake();
 
-    // Lookahead handshake: publish what the parameter asks for, let the
-    // AsyncUpdater tell the host on the message thread, and only reconfigure
-    // once the host has actually been told. Until then the engine keeps
-    // running at the latency currently reported, which is what makes the
-    // switch safe mid-playback.
-    const auto desiredLookahead = resolveLookaheadSamples();
-
-    if (desiredLookahead != appliedLookaheadSamples.load (std::memory_order_relaxed))
-    {
-        if (reportedLookaheadSamples.load (std::memory_order_acquire) == desiredLookahead)
-        {
-            appliedLookaheadSamples.store (desiredLookahead, std::memory_order_relaxed);
-            engine.setLookaheadSamples (desiredLookahead);
-            engine.reset();
-        }
-        else if (requestedLookaheadSamples.exchange (desiredLookahead, std::memory_order_relaxed) != desiredLookahead)
-        {
-            triggerAsyncUpdate();
-        }
-    }
+    bypassDelay.setDelaySamples (appliedLookaheadSamples.load (std::memory_order_relaxed));
+    bypassDelay.push (juce::dsp::AudioBlock<const float> (mainBuffer));
 
     juce::dsp::AudioBlock<float> block (mainBuffer);
 
     const auto sidechainBus = getBus (true, 1);
+    auto processed = false;
 
     if (sidechainBus != nullptr && sidechainBus->isEnabled())
     {
@@ -605,13 +601,70 @@ void TriptychAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
         if (sidechainBuffer.getNumChannels() > 0)
         {
+            basilica::scrubNonFinite (sidechainBuffer);
+
             const juce::dsp::AudioBlock<const float> sidechainBlock (sidechainBuffer);
             engine.process (block, &sidechainBlock);
-            return;
+            processed = true;
         }
     }
 
-    engine.process (block);
+    if (! processed)
+        engine.process (block);
+
+    // Finite but extreme input can still overflow inside a filter. Drop the
+    // poisoned state and this block instead of letting it latch.
+    if (! basilica::allSamplesFinite (mainBuffer))
+    {
+        engine.reset();
+        mainBuffer.clear();
+    }
+}
+
+void TriptychAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    auto mainBuffer = getBusBuffer (buffer, false, 0);
+
+    for (auto channel = getMainBusNumInputChannels(); channel < getMainBusNumOutputChannels(); ++channel)
+        mainBuffer.clear (channel, 0, mainBuffer.getNumSamples());
+
+    // Lookahead can be changed while bypassed, so the latency stays serviced.
+    serviceLookaheadHandshake();
+
+    // A delay of 0 leaves the block untouched.
+    bypassDelay.setDelaySamples (appliedLookaheadSamples.load (std::memory_order_relaxed));
+
+    juce::dsp::AudioBlock<float> block (mainBuffer);
+    bypassDelay.processInPlace (block);
+}
+
+void TriptychAudioProcessor::serviceLookaheadHandshake()
+{
+    // Publish what the parameter asks for, let the AsyncUpdater tell the host
+    // on the message thread, and only reconfigure once the host has actually
+    // been told. Until then the engine keeps running at the latency currently
+    // reported, which is what makes the switch safe mid-playback.
+    const auto desiredLookahead = resolveLookaheadSamples();
+    const auto appliedLookahead = appliedLookaheadSamples.load (std::memory_order_relaxed);
+    const auto reportedLookahead = reportedLookaheadSamples.load (std::memory_order_acquire);
+
+    // Also act when applied already equals desired but the host was last told
+    // something else (Off -> 3 ms -> Off inside the async window).
+    if (desiredLookahead == appliedLookahead && desiredLookahead == reportedLookahead)
+        return;
+
+    if (reportedLookahead == desiredLookahead)
+    {
+        appliedLookaheadSamples.store (desiredLookahead, std::memory_order_relaxed);
+        engine.setLookaheadSamples (desiredLookahead);
+        engine.reset();
+    }
+    else if (requestedLookaheadSamples.exchange (desiredLookahead, std::memory_order_relaxed) != desiredLookahead)
+    {
+        triggerAsyncUpdate();
+    }
 }
 
 //==============================================================================
@@ -648,7 +701,18 @@ void TriptychAudioProcessor::setStateInformation (const void* data, int sizeInBy
     if (xmlState == nullptr || ! xmlState->hasTagName (apvts.state.getType()))
         return;
 
-    const auto incoming = juce::ValueTree::fromXml (*xmlState);
+    auto incoming = juce::ValueTree::fromXml (*xmlState);
+
+    // A corrupt or hostile chunk can carry value="nan" or "inf". Drop those
+    // entries so no non-finite value reaches a parameter.
+    for (auto index = incoming.getNumChildren(); --index >= 0;)
+    {
+        const auto child = incoming.getChild (index);
+
+        if (child.hasProperty ("value")
+            && ! basilica::isFiniteSample (static_cast<float> (static_cast<double> (child.getProperty ("value")))))
+            incoming.removeChild (index, nullptr);
+    }
 
     // Schema resolution. A tree without the attribute was written by v0.4.0
     // or older; a v0.4.0-shaped tree simply lacks the twenty-three v0.5.0 IDs

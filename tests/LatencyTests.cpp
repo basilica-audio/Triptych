@@ -142,3 +142,125 @@ TEST_CASE ("TriptychEngine::getLatencySamples() follows the configured lookahead
     engine.setLookaheadSamples (0);
     CHECK (engine.getLatencySamples() == 0);
 }
+
+// Issue #60 / TRIPTYCH-02: Off -> 3 ms -> Off inside the async window. The
+// request for 3 ms is published, the parameter returns to Off before the
+// handler runs, the handler then reports 3 ms to the host. The engine must
+// not stay at 0 while the host compensates 3 ms: the processor has to
+// reconcile and report 0 again.
+TEST_CASE ("Latency handshake reconciles Off -> 3 ms -> Off inside the async window", "[latency][lookahead][threading]")
+{
+    constexpr auto sampleRate = 48000.0;
+    constexpr int blockSize = 256;
+
+    TriptychAudioProcessor processor;
+    processor.prepareToPlay (sampleRate, blockSize);
+    REQUIRE (processor.getLatencySamples() == 0);
+
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+
+    auto* parameter = processor.apvts.getParameter (ParamIDs::lookahead);
+    REQUIRE (parameter != nullptr);
+
+    parameter->setValueNotifyingHost (parameter->convertTo0to1 (2.0f)); // 3 ms
+    buffer.clear();
+    processor.processBlock (buffer, midi); // publishes the request, async update pending
+
+    parameter->setValueNotifyingHost (parameter->convertTo0to1 (0.0f)); // back to Off
+    processor.handleUpdateNowIfNeeded(); // handler reports the stale 3 ms to the host
+    REQUIRE (processor.getLatencySamples() == expectedLatencySamples (2, sampleRate));
+
+    for (int round = 0; round < 3; ++round)
+    {
+        buffer.clear();
+        processor.processBlock (buffer, midi);
+        processor.handleUpdateNowIfNeeded();
+    }
+
+    REQUIRE (processor.getLatencySamples() == 0);
+}
+
+// A host may answer a latency change by re-preparing on the same thread.
+TEST_CASE ("prepareToPlay from inside the latency notification does not deadlock", "[latency][lookahead][threading]")
+{
+    struct ReprepareListener final : juce::AudioProcessorListener
+    {
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+
+        void audioProcessorChanged (juce::AudioProcessor* changed, const ChangeDetails& details) override
+        {
+            if (details.latencyChanged && calls == 0)
+            {
+                ++calls;
+                changed->prepareToPlay (48000.0, 512);
+            }
+        }
+
+        int calls = 0;
+    };
+
+    TriptychAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+
+    ReprepareListener listener;
+    processor.addListener (&listener);
+    selectLookahead (processor, 2, 48000.0, 512);
+    processor.removeListener (&listener);
+
+    CHECK (listener.calls == 1);
+    CHECK (processor.getLatencySamples() == expectedLatencySamples (2, 48000.0));
+}
+
+TEST_CASE ("processBlockBypassed delays the dry signal by the reported latency", "[latency][lookahead][bypass]")
+{
+    constexpr int blockSize = 512;
+
+    for (const auto choice : { 0, 2 })
+    {
+        INFO ("lookaheadChoice=" << choice);
+
+        TriptychAudioProcessor processor;
+        auto* parameter = processor.apvts.getParameter (ParamIDs::lookahead);
+        parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (choice)));
+        processor.prepareToPlay (48000.0, blockSize);
+
+        const auto latency = processor.getLatencySamples();
+        REQUIRE (latency == expectedLatencySamples (choice, 48000.0));
+
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+
+        buffer.clear();
+        buffer.setSample (0, 10, 1.0f);
+        processor.processBlockBypassed (buffer, midi);
+
+        for (int i = 0; i < blockSize; ++i)
+            CHECK (buffer.getSample (0, i) == (i == 10 + latency ? 1.0f : 0.0f));
+    }
+}
+
+TEST_CASE ("Engaging bypass keeps the audio already in flight", "[latency][lookahead][bypass]")
+{
+    constexpr int blockSize = 512;
+
+    TriptychAudioProcessor processor;
+    auto* parameter = processor.apvts.getParameter (ParamIDs::lookahead);
+    parameter->setValueNotifyingHost (parameter->convertTo0to1 (2.0f));
+    processor.prepareToPlay (48000.0, blockSize);
+
+    const auto latency = processor.getLatencySamples();
+    REQUIRE (latency > 12);
+
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+
+    buffer.clear();
+    buffer.setSample (0, blockSize - 12, 0.25f);
+    processor.processBlock (buffer, midi);
+
+    buffer.clear();
+    processor.processBlockBypassed (buffer, midi);
+
+    CHECK (buffer.getSample (0, latency - 12) == 0.25f);
+}

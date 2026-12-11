@@ -1,4 +1,5 @@
 #include "TriptychEngine.h"
+#include "NonFiniteGuard.h"
 
 #include <cmath>
 
@@ -134,12 +135,20 @@ void TriptychEngine::reset()
 
 void TriptychEngine::setLowMidSplitHz (float newFrequencyHz)
 {
+    // jlimit passes NaN through into the filter coefficients.
+    if (! basilica::isFiniteSample (newFrequencyHz))
+        return;
+
     lastLowMidSplitHz = newFrequencyHz;
     lowMidSplitSmoothed.setTargetValue (newFrequencyHz);
 }
 
 void TriptychEngine::setMidHighSplitHz (float newFrequencyHz)
 {
+    // jlimit passes NaN through into the filter coefficients.
+    if (! basilica::isFiniteSample (newFrequencyHz))
+        return;
+
     lastMidHighSplitHz = newFrequencyHz;
     midHighSplitSmoothed.setTargetValue (newFrequencyHz);
 }
@@ -175,6 +184,9 @@ void TriptychEngine::setLookaheadSamples (int newLookaheadSamples) noexcept
 
 void TriptychEngine::setMixPercent (float newMixPercent)
 {
+    if (! basilica::isFiniteSample (newMixPercent))
+        return;
+
     lastMixPercent = juce::jlimit (0.0f, 100.0f, newMixPercent);
     dryWetMixer.setWetMixProportion (lastMixPercent * 0.01f);
 }

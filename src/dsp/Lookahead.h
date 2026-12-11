@@ -55,6 +55,34 @@ namespace trpt
 
         int getDelaySamples() const noexcept { return delaySamples; }
 
+        // Records `block` into the line without reading from it, to keep the
+        // history current for a later processInPlace().
+        void push (const juce::dsp::AudioBlock<const float>& block) noexcept
+        {
+            if (delaySamples == 0)
+                return;
+
+            const auto numChannels = juce::jmin (block.getNumChannels(), channels);
+            const auto numSamples = block.getNumSamples();
+
+            for (size_t channel = 0; channel < numChannels; ++channel)
+            {
+                const auto* data = block.getChannelPointer (channel);
+                auto* line = buffer.data() + channel * static_cast<size_t> (capacity);
+                auto write = writeIndex;
+
+                for (size_t sample = 0; sample < numSamples; ++sample)
+                {
+                    line[write] = data[sample];
+
+                    if (++write >= capacity)
+                        write = 0;
+                }
+            }
+
+            writeIndex = static_cast<int> ((static_cast<size_t> (writeIndex) + numSamples) % static_cast<size_t> (capacity));
+        }
+
         // Delays `block` in place by the current delay length. A delay of 0 is
         // a structural no-op: the block is not touched at all, so a
         // lookahead-Off instance is bit-identical to having no delay line in

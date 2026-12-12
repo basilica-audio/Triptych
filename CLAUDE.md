@@ -38,7 +38,7 @@ Release/universal + pluginval + auval run in CI, not locally.
 
 ## v0.5.0 gotchas worth remembering
 - `juce::dsp::BallisticsFilter`'s "attack time" is a **period**, not a time constant: its coefficient is `exp(-2*pi*1000/(fs*timeMs))`, so the 63% point arrives after `timeMs / (2*pi)` ms. Any test asserting a measured time constant has to account for that.
-- `juce::dsp::DryWetMixer` default-constructs with a **maximum wet latency of 0**; `setWetLatency()` asserts unless it is constructed with a capacity (Triptych uses 1024, covering 5 ms at 192 kHz).
+- `juce::dsp::DryWetMixer` default-constructs with a **maximum wet latency of 0**; `setWetLatency()` asserts unless it is constructed with a capacity (Triptych uses 4096, covering 5 ms at 768 kHz).
 - `AudioProcessor::getSampleRate()` is populated by the **host wrapper's** `setRateAndBufferSizeDetails()`, not by `prepareToPlay()`. A processor driven directly (as every unit test does) reads 0, so anything deriving samples from the rate must store it in `prepareToPlay` instead.
 - `ComboBoxAttachment` syncs the *selection* only - it never populates the item list. Fill the box from the parameter's own `choices` before attaching.
 - The plugin now has **two input buses**. Any `BusesLayout` handed to `setBusesLayout()` must describe both, with the sidechain disabled if unused.

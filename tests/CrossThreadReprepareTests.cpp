@@ -150,8 +150,8 @@
 //
 // THIS TEST reproduces the concurrent-entry scenario directly, extended
 // beyond Nave's 44.1k/96k sweep to also cover 192 kHz (Triptych's
-// maximumWetLatencySamples = 1024 in TriptychEngine.h is sized for "5 ms at
-// 192 kHz", i.e. deliberately built to support that rate): a host thread
+// maximumWetLatencySamples = 4096 in TriptychEngine.h is sized for "5 ms at
+// 768 kHz", i.e. deliberately built to support that rate): a host thread
 // repeatedly reprepares at 44.1k/96k/192k across a small (64) and a large
 // (2048) block size and processes audio (simulating the host's own
 // prepareToPlay()-calling thread, which need not be the message thread),
